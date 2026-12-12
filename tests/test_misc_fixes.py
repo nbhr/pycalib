@@ -75,10 +75,25 @@ class TestTimestamp(unittest.TestCase):
             np.testing.assert_allclose([x[c] - x[0] for c in range(3)], offset, atol=1e-2)
 
 
+BAL_FILENAME = 'problem-49-7776-pre.txt.bz2'
+BAL_URL = 'https://grail.cs.washington.edu/projects/bal/data/ladybug/problem-49-7776-pre.txt.bz2'
+
+
+def bal_file():
+    """Returns the path to the BAL sample.  Downloads it to tests/ if not found (test_ba.py uses the CWD)."""
+    for fn in (os.path.join(os.path.dirname(__file__), BAL_FILENAME), BAL_FILENAME):
+        if os.path.isfile(fn):
+            return fn
+    import urllib.request
+    fn = os.path.join(os.path.dirname(__file__), BAL_FILENAME)
+    urllib.request.urlretrieve(BAL_URL, fn)
+    return fn
+
+
 class TestBal(unittest.TestCase):
 
     def test_cam9(self):
-        with bz2.open(os.path.join(os.path.dirname(__file__), 'problem-49-7776-pre.txt.bz2')) as fp:
+        with bz2.open(bal_file()) as fp:
             cam9, X, ci, pi, x = pycalib.bal.bal_read(fp)
         x = pycalib.bal.bal_flip_uv(x)
         cam17, _ = pycalib.bal.bal_cam9_to_cam17(cam9)
@@ -88,7 +103,7 @@ class TestBal(unittest.TestCase):
         np.testing.assert_allclose(Y9, Y17)
 
     def test_conversion_to_opencv(self):
-        with bz2.open(os.path.join(os.path.dirname(__file__), 'problem-49-7776-pre.txt.bz2')) as fp:
+        with bz2.open(bal_file()) as fp:
             cam9, X, ci, pi, x = pycalib.bal.bal_read(fp)
         # projection by the BAL definition: P = R X + t, p = -P / P.z, f * r(p) * p
         P = pycalib.ba.rotate(X[pi], cam9[ci, :3]) + cam9[ci, 3:6]
