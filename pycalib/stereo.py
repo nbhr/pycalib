@@ -2,7 +2,24 @@ import cv2
 import numpy as np
 import matplotlib.pyplot as plt
 from .plot import plotCamera, axisEqual3D
-from .calib import triangulate_Npts
+from .calib import triangulate_Npts, undistort_points, distort_points
+
+def _has_distortion(d):
+    return d is not None and np.count_nonzero(d) > 0
+
+def _undistort(pts2d_Nx2, K, d):
+    # distorted pixels -> undistorted pixels (with the same K)
+    if not _has_distortion(d):
+        return pts2d_Nx2
+    p = np.ascontiguousarray(pts2d_Nx2, dtype=np.float64).reshape((-1,1,2))
+    return undistort_points(p, K, d).reshape((-1,2))
+
+def _distort(pts2d_Nx2, K, d):
+    # undistorted pixels -> distorted pixels (with the same K)
+    if not _has_distortion(d):
+        return pts2d_Nx2
+    p = np.ascontiguousarray(pts2d_Nx2, dtype=np.float64).reshape((-1,1,2))
+    return distort_points(p, K, d).reshape((-1,2))
 
 class StereoPair:
     def __init__(self, K1, d1, imgsz1, R1_w2c, t1_w2c, K2, d2, imgsz2, R2_w2c, t2_w2c, scale=2, alpha=-1):
@@ -47,8 +64,8 @@ class StereoPair:
         ret = cv2.stereoRectify(K1, d1, K2, d2, self.rectified_imgsz, self.R12, self.t12, flags=0, alpha=alpha)
         if scale != 1:
             ret = list(ret)
-            ret[2][0:2, 0:3] = scale * ret[2][0:2, 0:3] # P1
-            ret[3][0:2, 0:3] = scale * ret[3][0:2, 0:3] # P2
+            ret[2][0:2, :] = scale * ret[2][0:2, :] # P1
+            ret[3][0:2, :] = scale * ret[3][0:2, :] # P2 (incl. Tx*f or Ty*f in the 4th column)
             ret[4][:,3] = scale * ret[4][:,3] # Q
             ret[5] = tuple(scale * x for x in ret[5]) # validPixROI1
             ret[6] = tuple(scale * x for x in ret[6]) # validPixROI2
@@ -82,8 +99,8 @@ class StereoPair:
         self.Pr = np.array([self.P1r, self.P2r])
         assert self.Pr.shape == (2, 3, 4)
 
-        self.map1_x, self.map1_y = cv2.initUndistortRectifyMap(K1, None, self.rectified_R1, self.rectified_K1, self.rectified_imgsz, cv2.CV_32FC1)
-        self.map2_x, self.map2_y = cv2.initUndistortRectifyMap(K2, None, self.rectified_R2, self.rectified_K2, self.rectified_imgsz, cv2.CV_32FC1)
+        self.map1_x, self.map1_y = cv2.initUndistortRectifyMap(K1, d1, self.rectified_R1, self.rectified_K1, self.rectified_imgsz, cv2.CV_32FC1)
+        self.map2_x, self.map2_y = cv2.initUndistortRectifyMap(K2, d2, self.rectified_R2, self.rectified_K2, self.rectified_imgsz, cv2.CV_32FC1)
 
     def rectify_img_1(self, img1, interpolation=cv2.INTER_NEAREST):
         """
@@ -189,7 +206,8 @@ class StereoPair:
                 The size is Nx2.
         """
 
-        p = cv2.convertPointsToHomogeneous(pts2d_Nx2).reshape((-1,3))
+        p = _undistort(pts2d_Nx2, self.K1, self.d1)
+        p = cv2.convertPointsToHomogeneous(p).reshape((-1,3))
         c = (self.rectified_K1 @ self.rectified_R1 @ np.linalg.inv(self.K1) @ p.T).T
         c = c / c[:,2,None]
         return c[:,:2]
@@ -208,7 +226,8 @@ class StereoPair:
                 The size is Nx2.
         """
 
-        p = cv2.convertPointsToHomogeneous(pts2d_Nx2).reshape((-1,3))
+        p = _undistort(pts2d_Nx2, self.K2, self.d2)
+        p = cv2.convertPointsToHomogeneous(p).reshape((-1,3))
         c = (self.rectified_K2 @ self.rectified_R2 @ np.linalg.inv(self.K2) @ p.T).T
         c = c / c[:,2,None]
         return c[:,:2]
@@ -230,7 +249,7 @@ class StereoPair:
         p = cv2.convertPointsToHomogeneous(pts2d_Nx2).reshape((-1,3))
         c = (self.K1 @ self.rectified_R1.T @ np.linalg.inv(self.rectified_K1) @ p.T).T
         c = c / c[:,2,None]
-        return c[:,:2]
+        return _distort(c[:,:2], self.K1, self.d1)
 
     def unrectify_pts2d_2(self, pts2d_Nx2):
         """
@@ -249,7 +268,7 @@ class StereoPair:
         p = cv2.convertPointsToHomogeneous(pts2d_Nx2).reshape((-1,3))
         c = (self.K2 @ self.rectified_R2.T @ np.linalg.inv(self.rectified_K2) @ p.T).T
         c = c / c[:,2,None]
-        return c[:,:2]
+        return _distort(c[:,:2], self.K2, self.d2)
 
     def triangulate_pts(self, p1_rectified_Nx2, p2_rectified_Nx2):
         """
@@ -285,14 +304,17 @@ class StereoPair:
 
         Returns:
             np.ndarray
-                3D points in WCS. The size is Nx3.
+                3D points in WCS. The size is HxWx3.
+            np.ndarray
+                HxW bool mask of valid pixels (finite disparity and finite 3D point).
         """
 
         # triangulate in rectified cam1
         dmap = disparity_c1_minus_c2.astype(np.float32)
-        X1r = cv2.reprojectImageTo3D(dmap, self.rectified_Q, handleMissingValues=True)
-        # reprojectImageTo3D maps points with zero disparity to 10000
-        mask = (X1r[:,:,2] != 10000)
+        # Note: handleMissingValues=True would treat the pixels of the *minimum* disparity
+        # as missing (not NaN), so the mask is computed from the finite values instead.
+        X1r = cv2.reprojectImageTo3D(dmap, self.rectified_Q, handleMissingValues=False)
+        mask = np.isfinite(dmap) & np.all(np.isfinite(X1r), axis=2)
         # unrectify
         X1 = self.unrectify_pts3d_1(X1r.reshape((-1,3))).reshape(X1r.shape)
         # to WCS

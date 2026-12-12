@@ -135,6 +135,7 @@ def plotCameras(camera_params, points_3d, *, scale=-1, title=None, draw_zplane=F
 
 def plotMirror(ax, objpts, n, d, label):
     assert objpts.shape[1] == 3
-    t = - objpts @ n.reshape((3,1)) - d
+    # project the points onto the mirror plane n^T X + d = 0 (|n| = 1)
+    t = objpts @ n.reshape((3,1)) + d
     p = objpts - t.reshape((-1,1)) * n.reshape((1,3))
     ax.plot(p[:,0], p[:,1], p[:,2], label=label)

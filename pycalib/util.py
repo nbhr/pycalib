@@ -4,6 +4,14 @@ import gzip
 import bz2
 import json
 import yaml
+import warnings
+
+def warn_if_not_square_pixel(K, func_name, *, rtol=1e-6):
+    """ Warn if K has fx != fy or a non-zero skew, which `func_name` does not support """
+    K = np.asarray(K)
+    fx, fy, skew = K[0, 0], K[1, 1], K[0, 1]
+    if not np.isclose(fx, fy, rtol=rtol, atol=0) or not np.isclose(skew, 0, rtol=0, atol=rtol * abs(fx)):
+        warnings.warn(f'{func_name}() assumes fx == fy and skew == 0, but fx={fx}, fy={fy}, skew={skew}. Only fx is used.', stacklevel=3)
 
 def check_observations(camera_indices, point_indices, points_2d, *, allow_unused_camera=False):
     n_observations = points_2d.shape[0]
@@ -92,10 +100,14 @@ def open_z(filename, mode):
         return filename
 
     f, e = os.path.splitext(filename)
-    if e.lower() == '.gz':
-        return gzip.open(filename, mode)
-    elif e.lower() == '.bz2':
-        return bz2.open(filename, mode)
+    if e.lower() in ('.gz', '.bz2'):
+        # gzip.open() and bz2.open() use binary mode by default, unlike open()
+        if 'b' not in mode and 't' not in mode:
+            mode = mode + 't'
+        if e.lower() == '.gz':
+            return gzip.open(filename, mode)
+        else:
+            return bz2.open(filename, mode)
     else:
         return open(filename, mode)
 
@@ -109,6 +121,11 @@ def is_shape(a, sz):
     return True
 
 def transpose_to_col(a, m):
+    """
+    Returns a 2D array of N x m, i.e., N points of m-dim given as rows.
+    A 2D input of m x N (m != N) is transposed.  A 1D input of length m is returned as m x 1
+    (not 1 x m) for backward compatibility.  Use reshape() for a single vector.
+    """
     if a.ndim == 1:
         return a.reshape((m, 1))
 

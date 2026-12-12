@@ -83,8 +83,7 @@ def detect_qrcode_gopro(filename, *, begin=0, end=-1, fmt='gopro', verbose_lv=0)
 
 
 def estimate_offset_only(X_all, Y_all, alpha):
-    X = X_all * alpha
-    beta = np.mean(Y_all - X_all)
+    beta = np.mean(Y_all - alpha * X_all)
     return beta
     
 def estimate_offset(X_all, Y_all, *, fps=0):
@@ -99,8 +98,10 @@ def estimate_offset(X_all, Y_all, *, fps=0):
 
     Returns
     -------
-    offset: float
-        frame offset between the cameras
+    offset: ndarray
+        frame offsets o_{0,c} = (beta_0 - beta_c) / alpha of each camera c from the camera 0.
+        The frame x_0 of the camera 0 and the frame x_c = x_0 + o_{0,c} of the camera c have
+        the same timestamp.
     alpha: float
         slope alpha to map frame index to timestamp
     beta: ndarray
@@ -136,7 +137,8 @@ def estimate_offset(X_all, Y_all, *, fps=0):
         alpha = x[0]
         beta = x[1:]
 
-    offset = (beta - beta[0]) / alpha
+    # o_{0,c} = (beta_0 - beta_c) / alpha, i.e., x_c = x_0 + o_{0,c} at the same timestamp
+    offset = (beta[0] - beta) / alpha
     
     rmse_all = []
     for c, (X, Y) in enumerate(zip(X_all, Y_all)):

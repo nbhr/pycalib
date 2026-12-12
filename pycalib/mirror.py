@@ -4,6 +4,7 @@
 #
 
 import numpy as np
+import warnings
 import cv2
 import scipy as sp
 import itertools
@@ -13,9 +14,14 @@ def w2c(Xp: np.ndarray, rvec: np.ndarray, tvec:np.ndarray) -> np.ndarray:
     x = R @ Xp.T + tvec.reshape((3, 1))
     return x.T
 
-def sub_tmn_orth(Cp_candidates: np.ndarray) -> np.ndarray:
+def sub_tmn_orth(Cp_candidates) -> np.ndarray:
+    # Cp_candidates[i] is a list of the candidates of the 3x3 points for the i-th mirror.
+    # The number of the candidates can differ between the mirrors (P3P returns up to 4 solutions).
     num_mirrors = len(Cp_candidates)
-    assert Cp_candidates.shape[2:] == (3, 3), Cp_candidates.shape
+    for cands in Cp_candidates:
+        assert len(cands) > 0, 'no P3P solution'
+        for cp in cands:
+            assert np.shape(cp) == (3, 3), np.shape(cp)
     best_rho = np.inf
     best_cp = None
     for cp in itertools.product(*Cp_candidates):
@@ -31,6 +37,7 @@ def sub_tmn_orth(Cp_candidates: np.ndarray) -> np.ndarray:
     return best_cp
 
 def make_A(Xp, n):
+    # assumes a planar reference object, i.e., Xp[:,2] == 0 (Xp[:,2] is not used)
     num_mirrors = len(n)
     num_points = len(Xp)
     assert n.shape == (num_mirrors, 3), n.shape
@@ -186,6 +193,7 @@ def tnm(Xp: np.ndarray, q: np.ndarray, K: np.ndarray, *, flags=None) -> [np.ndar
     ----------
     Xp : numpy.ndarray
         Nx3 matrix representing 3D coordinates of N reference points in the reference coordinate system.
+        The reference points must be on the plane Z=0, i.e., Xp[:,2] == 0.
     q : numpy.ndarray
         MxNx2 matrix representing 2D projections of N reference points obeserved via M mirrors.
         NaN values indicate "masked / invalid" points.
@@ -218,6 +226,8 @@ def tnm(Xp: np.ndarray, q: np.ndarray, K: np.ndarray, *, flags=None) -> [np.ndar
     
     assert Xp.shape == (N, 3), Xp.shape
     assert q.shape == (M, N, 2), q.shape
+    if not np.allclose(Xp[:,2], 0):
+        warnings.warn('tnm() assumes that the reference points are on the plane Z=0, but Xp[:,2] is not zero. Xp[:,2] is ignored in the linear solution.', stacklevel=2)
     assert K.shape == (3, 3), K.shape
 
     # solve PnP for each mirror to get the mirrored 3D pts
@@ -247,7 +257,7 @@ def tnm(Xp: np.ndarray, q: np.ndarray, K: np.ndarray, *, flags=None) -> [np.ndar
             for rv, tv in zip(rvecs, tvecs):
                 tmp.append(w2c(Xp, rv, tv))
             Cp_candidates.append(tmp)
-        Cp = sub_tmn_orth(np.array(Cp_candidates))
+        Cp = sub_tmn_orth(Cp_candidates)
     Cp = np.array(Cp)
 
     # compute the extrinsic camera parameter with the proposed method
@@ -260,9 +270,34 @@ def tnm(Xp: np.ndarray, q: np.ndarray, K: np.ndarray, *, flags=None) -> [np.ndar
 
 def cart2sph(xyz):
     xyz = xyz.reshape((-1, 3))
-    theta = np.arccos(xyz[:,2])
-    phi = np.sign(xyz[:,1])*np.arccos(xyz[:,0] / np.linalg.norm(xyz[:,:2], axis=1))
+    theta = np.arccos(np.clip(xyz[:,2], -1, 1))
+    phi = np.arctan2(xyz[:,1], xyz[:,0])
     return theta, phi
+
+def tangent_basis(n):
+    """ Orthonormal basis e1, e2 (Mx3 each) of the tangent planes of unit vectors n (Mx3) """
+    n = n.reshape((-1, 3))
+    # pick the axis least parallel to n to avoid a degenerate cross product
+    a = np.eye(3)[np.argmin(np.abs(n), axis=1)]
+    e1 = np.cross(n, a)
+    e1 /= np.linalg.norm(e1, axis=1, keepdims=True)
+    e2 = np.cross(n, e1)
+    return e1, e2
+
+def exp_map_sphere(n0, v):
+    """ Exponential map on the unit sphere at n0 (Mx3) of tangent vectors v (Mx3) """
+    s = np.linalg.norm(v, axis=1, keepdims=True)
+    return np.cos(s) * n0 + np.sinc(s / np.pi) * v
+
+def log_map_sphere(n0, n, e1, e2):
+    """ Inverse of exp_map_sphere: returns the coefficients (a, b) (Mx2) of v = a e1 + b e2 """
+    n = n / np.linalg.norm(n, axis=1, keepdims=True)
+    c = np.clip(np.sum(n0 * n, axis=1, keepdims=True), -1, 1)
+    w = n - c * n0
+    s = np.arccos(c)
+    # v = s * w / |w| = w / sinc(s)
+    v = w / np.sinc(s / np.pi)
+    return np.hstack([np.sum(v * e1, axis=1, keepdims=True), np.sum(v * e2, axis=1, keepdims=True)])
 
 def sph2cart(theta, phi):
     st = np.sin(theta)
@@ -316,14 +351,21 @@ def tnm_ba(Xp: np.ndarray, q: np.ndarray, K: np.ndarray, R0: np.ndarray, T0: np.
     assert n0.shape == (num_mirrors, 3) or n0.shape == (num_mirrors, 3, 1), n0.shape
     assert d0.shape == (num_mirrors,), d0.shape
 
+    # Each mirror normal n is parameterized by a 2D vector (a, b) on the tangent plane at its
+    # initial value n0 by the exponential map n = cos(|v|) n0 + sin(|v|) v / |v|, v = a e1 + b e2.
+    # Unlike the spherical coordinates, this has no singularity around n0 (e.g., n0 = (0,0,-1)).
+    # The only singularity is at -n0, i.e., |v| = pi.
+    n_base = np.asarray(n0, dtype=np.float64).reshape((num_mirrors, 3))
+    n_base = n_base / np.linalg.norm(n_base, axis=1, keepdims=True)
+    e1, e2 = tangent_basis(n_base)
+
     def encode(R, T, n, d):
         x = []
         x.extend(cv2.Rodrigues(R)[0].flatten().tolist())
         x.extend(T.flatten().tolist())
-        theta, phi = cart2sph(n)
-        x.extend(theta.tolist())
-        x.extend(phi.tolist())
-        #x.extend(n.flatten().tolist())
+        ab = log_map_sphere(n_base, np.asarray(n).reshape((num_mirrors, 3)), e1, e2)
+        x.extend(ab[:,0].tolist())
+        x.extend(ab[:,1].tolist())
         x.extend(d.flatten().tolist())
         return np.array(x)
 
@@ -332,10 +374,10 @@ def tnm_ba(Xp: np.ndarray, q: np.ndarray, K: np.ndarray, R0: np.ndarray, T0: np.
         T = x[3:6]
         m = (len(x)-6) // 3
         assert 3*m+6 == len(x)
-        theta = x[6:6+m]
-        phi = x[6+m:6+2*m]
+        a = x[6:6+m]
+        b = x[6+m:6+2*m]
         d = x[6+2*m:]
-        n = sph2cart(theta, phi)
+        n = exp_map_sphere(n_base, a[:,None]*e1 + b[:,None]*e2)
         return R, T, n, d
 
     def objfun(x, Xp, q, K):
@@ -350,7 +392,7 @@ def tnm_ba(Xp: np.ndarray, q: np.ndarray, K: np.ndarray, R0: np.ndarray, T0: np.
     R_, T_, n_, d_ = decode(x0)
     assert np.allclose(R0, R_)
     assert np.allclose(T0, T_)
-    assert np.allclose(n0, n_)
+    assert np.allclose(np.reshape(n0, (num_mirrors, 3)), n_)
     assert np.allclose(d0, d_)
 
     ret = sp.optimize.least_squares(objfun, x0, args=(Xp, q, K), verbose=verbose)

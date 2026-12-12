@@ -181,20 +181,19 @@ def triangulate_inliers(df_undistorted, X, P, *, primary_key=['frame', 'label'],
         pt3d = pycalib.calib.triangulate_Npts(pt2d, Pg)
         if bundle_adjustment:
             if key_w is None:
-                weights = np.ones(len(inliers))
+                weights = np.ones((len(inliers), pt2d.shape[1]))
             else:
                 weights = []
                 for c in inliers:
                     w = d[f'{key_w}_{c}']
                     weights.append(w.to_numpy())
-                weights = np.array(weights).flatten() # Nc
-#            weights = None
-#            weights = np.ones(len(inliers))
+                weights = np.array(weights) # Nc x Np
+            assert weights.shape == pt2d.shape[:2], weights.shape
             for i in range(pt2d.shape[1]):
                 p2 = pt2d[:,i,:]
                 p3 = pt3d[i].flatten()
                 assert p3.shape == (3,), p3
-                res = least_squares(reprojection_error_1pt_nview, p3, verbose=False, ftol=1e-4, method='trf', loss='linear', args=(p2, Pg, weights))
+                res = least_squares(reprojection_error_1pt_nview, p3, verbose=False, ftol=1e-4, method='trf', loss='linear', args=(p2, Pg, weights[:,i]))
                 pt3d[i] = res['x'].flatten()
         d[['X', 'Y', 'Z']] = pt3d
         df_all.append(d)

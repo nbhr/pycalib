@@ -1,5 +1,6 @@
 import cv2
 import numpy as np
+import warnings
 from scipy.sparse import lil_matrix
 from scipy.optimize import least_squares
 
@@ -7,6 +8,7 @@ import matplotlib.pyplot as plt
 
 import pycalib.plot
 import pycalib.calib
+import pycalib.util
 
 # https://scipy-cookbook.readthedocs.io/items/bundle_adjustment.html
 
@@ -18,7 +20,8 @@ def sqrt_symmetric_2x2_mat(m_Nx2x2):
     Parameters
     ----------
     m_Nx2x2 : ndarray
-        a N x 2 x 2 array (each 2x2 matrix must be symmetric and positive semi-definite)
+        a N x 2 x 2 array (each 2x2 matrix must be symmetric and positive semi-definite).
+        The result for a semi-definite (singular) matrix is singular too.
 
     Returns
     -------
@@ -30,14 +33,15 @@ def sqrt_symmetric_2x2_mat(m_Nx2x2):
     assert m_Nx2x2.shape == (N,2,2)
     assert np.allclose(m_Nx2x2, np.transpose(m_Nx2x2, axes=(0,2,1))), "m_Nx2x2 must be symmetric"
 
-    s = np.sqrt(np.linalg.det(m_Nx2x2))
-    t = np.sqrt(np.trace(m_Nx2x2, axis1=1, axis2=2) + 2*s)
+    # det can be slightly negative for semi-definite matrices due to round-off errors
+    s = np.sqrt(np.clip(np.linalg.det(m_Nx2x2), 0, None))
+    t = np.sqrt(np.clip(np.trace(m_Nx2x2, axis1=1, axis2=2) + 2*s, 0, None))
     assert s.shape == (N,)
     assert t.shape == (N,)
-    if np.any(t == 0):
-        print('[WARN] Some of covariance matrices are not positive definite.')
-        t[t==0] = 0.1 # fixme
-    sq = (1/t).reshape((-1,1,1)) * (m_Nx2x2 + s.reshape((-1,1,1))*np.eye(2))
+    # sqrt of a zero matrix is a zero matrix
+    with np.errstate(divide='ignore', invalid='ignore'):
+        sq = (1/t).reshape((-1,1,1)) * (m_Nx2x2 + s.reshape((-1,1,1))*np.eye(2))
+    sq[t == 0] = 0
     assert sq.shape == (N, 2, 2)
 
     return sq
@@ -246,7 +250,7 @@ def bundle_adjustment(camera_params, points_3d, camera_indices, point_indices, p
     loss: str or callable
         `linear`, `soft_l1`, `huber`, `cauchy`, or `arctan`.  See `loss` arg of `scipy.optimize.least_squares()`.
     cov: ndarray
-        N x 2 x 2 array of covariance matrices of 2D points.
+        N x 2 x 2 array of covariance matrices of 2D points.  Each must be symmetric and positive definite.
 
     Returns
     -------
@@ -316,6 +320,8 @@ def bundle_adjustment(camera_params, points_3d, camera_indices, point_indices, p
 
         # Standard deviation matrix == sqrt of covariance matrix
         # https://en.wikipedia.org/wiki/Standard_deviation#Standard_deviation_matrix
+        # whitening needs the inverse, so cov must be positive definite (not semi-definite)
+        assert np.all(np.linalg.eigvalsh(cov)[:,0] > 0), "cov must be positive definite"
         stdev = sqrt_symmetric_2x2_mat(cov)
         inv_stdev = np.linalg.inv(stdev)
         assert inv_stdev.shape == (n_observations, 2, 2)
@@ -393,7 +399,10 @@ def decode_camera_params(params_Nx17):
 def encode_camera_param(rmat, tvec, K, distCoeffs):
     """
     Convert camera parameters for optimization (mat -> 17 params)
+
+    The 17 params have a single focal length f (= K[0,0]) and no skew.
     """
+    pycalib.util.warn_if_not_square_pixel(K, 'encode_camera_param')
 
     x = np.zeros(17)
     x[:3] = cv2.Rodrigues(rmat)[0].reshape(-1)
@@ -401,6 +410,11 @@ def encode_camera_param(rmat, tvec, K, distCoeffs):
     x[6] = K[0,0]
     x[7] = K[0,2]
     x[8] = K[1,2]
+    distCoeffs = np.asarray(distCoeffs).reshape(-1)
+    if len(distCoeffs) > 8:
+        # k1, k2, p1, p2, k3, k4, k5, k6 are the first 8 in OpenCV (followed by s1-s4, tauX, tauY)
+        warnings.warn(f'encode_camera_param() supports 8 distortion coefficients (k1, k2, p1, p2, k3, k4, k5, k6), but {len(distCoeffs)} are given.  The rest {distCoeffs[8:].tolist()} are ignored.', stacklevel=2)
+        distCoeffs = distCoeffs[:8]
     x[9:9+len(distCoeffs)] = distCoeffs
     return x
 

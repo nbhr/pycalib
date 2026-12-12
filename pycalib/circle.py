@@ -10,7 +10,7 @@ def solve_circle_3d(K, ellipse, *, radius=1):
     Parameters
     ----------
     K : ndarray
-        Camera matrix
+        Camera matrix.  Assumes fx == fy and no skew (only K[0,0] is used as the focal length).
     ellipse : tuple
         (center, axes, angle) of the ellipse, given by cv2.fitEllipse()
 
@@ -26,6 +26,7 @@ def solve_circle_3d(K, ellipse, *, radius=1):
     assert len(ellipse) == 3, 'ellipse must be a tuple (center, axes, angle), given by cv2.fitEllipse()'
     assert radius > 0, 'radius must be positive'
 
+    pycalib.util.warn_if_not_square_pixel(K, 'solve_circle_3d')
     A, B, C, D, E, F = ellipse_to_quadric(ellipse, K[0, 2], K[1, 2])
     c, n = solve_circle_from_quadric(A, B, C, D, E, F, K[0, 0], radius=radius)
 
@@ -156,7 +157,12 @@ def draw_ellipse_quadric(img, u0, v0, A, B, C, D, E, F, color=(0, 255, 0), thick
     if thickness<0:
         img[e < 0] = color
     else:
-        img[np.logical_and(e<=thickness, e>=thickness)] = color
+        # distance to the ellipse in pixels (first-order approximation |e| / |grad e|)
+        gx = 2*(A*x + B*y + D)
+        gy = 2*(B*x + C*y + E)
+        with np.errstate(divide='ignore', invalid='ignore'):
+            dist = np.abs(e) / np.sqrt(gx**2 + gy**2).reshape((h, w))
+        img[dist <= max(thickness, 1) / 2] = color
     return img
 
 def ellipse_to_quadric(ellipse, u0, v0):

@@ -5,6 +5,10 @@ from pycalib.util import transpose_to_col
 from skimage.transform import SimilarityTransform, EuclideanTransform
 
 def signed_epipolar_distance(x1h_Nx3, x2h_Nx3, F):
+    """
+    Signed distance (in pixels) from x2 to the epipolar line F @ x1 in the second image.
+    The homogeneous points x1h_Nx3 and x2h_Nx3 must be normalized as w = 1, i.e., (u, v, 1).
+    """
     assert x1h_Nx3.shape[1] == 3
     assert x2h_Nx3.shape[1] == 3
     l2_3xN = F @ x1h_Nx3.T
@@ -15,7 +19,7 @@ def signed_epipolar_distance(x1h_Nx3, x2h_Nx3, F):
 def signed_sampson_error(x1h_Nx3, x2h_Nx3, F):
     assert x1h_Nx3.shape[1] == 3
     assert x2h_Nx3.shape[1] == 3
-    l1_3xN = (x1h_Nx3 @ F.T).T
+    l1_3xN = F.T @ x2h_Nx3.T
     l2_3xN = F @ x1h_Nx3.T
     num = np.einsum('ni,in->n', x2h_Nx3, l2_3xN)
     den = np.sum(l1_3xN[:2,:]**2, axis=0) + np.sum(l2_3xN[:2,:]**2, axis=0)
@@ -65,8 +69,20 @@ def excalib(p1, p2, A, d):
     return R, t, E, status
 
 def recoverPose2(E, n1, n2, K1, K2, mask):
+    """
+    Decompose E into R and t satisfying x2 = R x1 + t, by the cheirality check of the inliers.
+
+    `mask` is the inlier mask (e.g., given by cv2.findFundamentalMat).  If None, all the points
+    are used.  The returned 3D points X (3xN) are triangulated for all the points including the
+    outliers; use `mask` to select the inliers.
+    """
     n1 = n1.reshape((-1, 2))
     n2 = n2.reshape((-1, 2))
+    if mask is None:
+        inliers = np.ones(len(n1), dtype=bool)
+    else:
+        inliers = np.asarray(mask).reshape(-1) > 0
+        assert len(inliers) == len(n1), (len(inliers), len(n1))
     R2a, R2b, t2 = cv2.decomposeEssentialMat(E)
     R1 = np.eye(3)
     t1 = np.zeros((3,1))
@@ -79,9 +95,9 @@ def recoverPose2(E, n1, n2, K1, K2, mask):
         P2 = K2 @ np.hstack((R2, t2))
         Xh1 = cv2.triangulatePoints(P1, P2, n1, n2)
         Xh1 /= Xh1[3,:]
-        z1 = np.sum(Xh1[2,:]>0)  # num of positive z points in Cam1 coordinate system
+        z1 = np.sum(Xh1[2,inliers]>0)  # num of positive z inliers in Cam1 coordinate system
         Xh2 = R2 @ Xh1[:3,:] + t2
-        z2 = np.sum(Xh2[2,:]>0)  # num of positive z points in Cam2 coordinate system
+        z2 = np.sum(Xh2[2,inliers]>0)  # num of positive z inliers in Cam2 coordinate system
         return (z1 + z2), Xh1[:3,:]
 
     zmax = -1
@@ -98,6 +114,9 @@ def recoverPose2(E, n1, n2, K1, K2, mask):
 def excalib2(p1, p2, A1, d1, A2, d2):
     """
     Returns R, t satisfying x2 = R * x1 + t (= p1 will be the world camera)
+
+    Returns R, t, E, status, X.  `status` is the RANSAC inlier mask, and X (3xN) is the
+    triangulated 3D points of all the input points including the outliers.
     """
     p1 = transpose_to_col(p1, 2).reshape((-1,1,2)).astype(float)
     p2 = transpose_to_col(p2, 2).reshape((-1,1,2)).astype(float)
@@ -229,9 +248,13 @@ def pose_registration(N, Rt_pairs, get_c2w=False):
     Returns
     -------
     R : ndarray
-        3N x 3 array of rotation matrices
+        3N x 3 array of rotation matrices (W2C, or C2W if get_c2w is True)
     t : ndarray
-        3N x 1 array of translation vectors
+        3N x 1 array of translation vectors (W2C, or C2W if get_c2w is True)
+    Rerr : float
+        residual of the rotation registration
+    Terr : float
+        residual of the translation registration
 
     Notes
     -----
@@ -245,29 +268,37 @@ def pose_registration(N, Rt_pairs, get_c2w=False):
     T_w2c, Terr = pose_registration_T(N, Rt_pairs, R_w2c)
     #print(T_w2c, Terr)
 
+    T_w2c = T_w2c.reshape((-1,1))
+
     # W2C -> C2W
     if get_c2w is True:
-        assert False, "not tested"
+        R_c2w = np.zeros_like(R_w2c)
+        T_c2w = np.zeros_like(T_w2c)
         for i in range(N):
-            R[i*3:i*3+3,:] = R[i*3:i*3+3,:].T
-            T[i*3:i*3+3] = - R[i*3:i*3+3,:] @ T[i*3:i*3+3]
+            R_c2w[i*3:i*3+3,:] = R_w2c[i*3:i*3+3,:].T
+            T_c2w[i*3:i*3+3] = - R_c2w[i*3:i*3+3,:] @ T_w2c[i*3:i*3+3]
+        return R_c2w, T_c2w, Rerr, Terr
 
-    return R_w2c, T_w2c.reshape((-1,1)), Rerr, Terr
+    return R_w2c, T_w2c, Rerr, Terr
 
 def quat2mat(q):
     """
     Quaternion to rotation matrix conversion
+
+    q = (x, y, z, w) is a unit quaternion in the scalar-last (Hamilton) convention,
+    same as scipy.spatial.transform.Rotation.from_quat(q).as_matrix().
     """
     x, y, z, w = q[0], q[1], q[2], q[3]
     return np.array([
-        [1 - 2*y*y - 2*z*z,      2*x*y + 2*w*z,      2*x*z - 2*w*y],
-        [    2*x*y - 2*w*z,  1 - 2*x*x - 2*z*z,      2*y*z + 2*w*x],
-        [    2*x*z + 2*w*y,      2*y*z - 2*w*x,  1 - 2*x*x - 2*y*y]])
+        [1 - 2*y*y - 2*z*z,      2*x*y - 2*w*z,      2*x*z + 2*w*y],
+        [    2*x*y + 2*w*z,  1 - 2*x*x - 2*z*z,      2*y*z - 2*w*x],
+        [    2*x*z - 2*w*y,      2*y*z + 2*w*x,  1 - 2*x*x - 2*y*y]])
 
 
 def rebase(R0_w2c, t0_w2c, R_w2c, t_w2c):
-    """Return R and t that satisfy c0 = R @ c + t. The camera c0 is specified by R0_w2c and t0_w2c, and the camera c is specified by R_w2c and t_w2c.
-    In other words, this computes the pose of camera c in the camera c0 coordinate system.
+    """Return R and t that satisfy c = R @ c0 + t, where c0 and c are the coordinates of a point in the
+    camera c0 (specified by R0_w2c and t0_w2c) and the camera c (specified by R_w2c and t_w2c).
+    In other words, this computes the W2C pose of camera c when the camera c0 coordinate system is used as the world.
     """
     assert R0_w2c.shape == (3, 3)
     assert R_w2c.shape == (3, 3)
@@ -542,24 +573,38 @@ class Camera:
         n3d = cv2.convertPointsToHomogeneous(n2d)
 
         # step3. project WITH dist, and R=I, t=0
-        pt2d_d = cv2.projectPoints(n3d, np.zeros(3), np.zeros(3), cameraMatrix=self.__A, distCoeffs=self.__d)
+        pt2d_d = cv2.projectPoints(n3d, np.zeros(3), np.zeros(3), cameraMatrix=self.__A, distCoeffs=self.__d)[0]
 
         return pt2d_d
 
 
 
 def lookat(eye, center, up):
-    eye = transpose_to_col(eye, 3)
-    center = transpose_to_col(center, 3)
-    up = transpose_to_col(up, 3)
-    
+    """
+    Returns the W2C pose R, t of a camera at `eye` looking at `center`.
+
+    The camera z axis points from `eye` to `center`, and the camera y axis is the component of
+    `up` orthogonal to z.  Note that the image y axis (v) points downward in the OpenCV
+    convention, so `up` appears in the lower half of the image (the image is upside down
+    w.r.t. `up`).  Give -up to make `up` appear upward in the image.
+
+    `eye`, `center`, and `up` can be (3,), (3,1), or (1,3) arrays.  `up` must not be
+    parallel to `center - eye`.
+    """
+    eye = np.asarray(eye, dtype=np.float64).reshape((3,1))
+    center = np.asarray(center, dtype=np.float64).reshape((3,1))
+    up = np.asarray(up, dtype=np.float64).reshape((3,1))
+
     ez = center - eye
+    assert np.linalg.norm(ez) > 0, 'eye and center must be different'
     ez = ez / np.linalg.norm(ez)
-    
+
     ey = up
     ey = ey / np.linalg.norm(ey)
 
     ex = np.cross(ey.T, ez.T).reshape((3,1))
+    # (if they are nearly parallel, the roll around z is numerically unstable)
+    assert np.linalg.norm(ex) > 0, 'up must not be parallel to center - eye'
     ex = ex / np.linalg.norm(ex)
     
     ey = np.cross(ez.T, ex.T).reshape((3,1))

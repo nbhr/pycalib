@@ -186,6 +186,17 @@ class TestRobustTriangulateConsensus(unittest.TestCase):
         err_ba = self.error_to_gt(X_ba, scene['X_gt_df'], cols=('X_in', 'Y_in', 'Z_in'))
         self.assertLess(err_ba.mean() / scene['scale'], 0.15)
 
+    def test_bundle_adjustment_with_weights_shared_inliers(self):
+        """Weighted BA when several points share the same set of inliers
+        (all points are visible from all cameras)."""
+        scene = self.make_scene(seed=5)
+        X_ba, _ = pycalib.robust.triangulate_consensus(
+            scene['df_gt'].copy(), scene['P'], bundle_adjustment=True, key_w='w', distorted=True,
+            camera_matrix=scene['K'], dist_coeffs=scene['D'],
+            nproc=1, show_pbar=False)
+        err = self.error_to_gt(X_ba, scene['X_gt_df'], cols=('X_in', 'Y_in', 'Z_in'))
+        self.assertLess(err.max() / scene['scale'], 1e-4)
+
 
 if __name__ == '__main__':
     unittest.main()

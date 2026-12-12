@@ -1,6 +1,7 @@
 import numpy as np
 import scipy.optimize
 import cv2
+from .util import warn_if_not_square_pixel
 
 # memo: cv2.fitEllipse returns ( (cx, cy), (2*a, 2*b), (theta_in_deg) )
 
@@ -58,6 +59,7 @@ def render_sphere(center_3d, radius, K, img_w, img_h):
 def calc_sphere_center_from_ellipse(ellipse, K, r=None):
     # Maalek and Lichti, "Correcting the Eccentricity Error of Projected Spherical Objectsin Perspective Cameras," 2021
     #ellipse = cv2.fitEllipse(cnt)
+    warn_if_not_square_pixel(K, 'calc_sphere_center_from_ellipse')
     cx, cy = ellipse[0]
     a, b = np.array(ellipse[1]) / 2
     theta = ellipse[2] / 180 * np.pi
