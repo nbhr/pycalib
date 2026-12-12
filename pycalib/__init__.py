@@ -15,7 +15,7 @@ __all__ = [
     "util",
     ]
 
-__version__ = '2026.07.22.1'
+__version__ = '2026.12.12.1'
 
 from .ba import *
 from .bal import *
